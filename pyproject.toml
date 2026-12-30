@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "negative-film-inverse"
-version = "0.5.0"
+version = "0.5.1"
 description = "Adaptive RAW film negative inversion pipeline for color (C-41) and B&W silver scans"
 readme = "README.md"
 license = {text = "MIT"}

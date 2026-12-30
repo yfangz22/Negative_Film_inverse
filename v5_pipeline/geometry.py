@@ -87,7 +87,13 @@ def _plateau(z, hints):
     if len(match) < 12:
         raise ValueError('Unresolved film-base chromaticity')
     bright = match[match[:, 1] >= np.percentile(match[:, 1], 99.5)]
-    return 10**np.median(bright, axis=0).astype(float)
+    peak = np.median(bright, axis=0)
+    # A small exposed corner or edge marking can bias the extreme tail.
+    # Shading can lower the plateau but should preserve its chromaticity.
+    band = np.median(match[match[:, 1] >= np.percentile(match[:, 1], 90)], axis=0)
+    if np.ptp(peak-band) > np.log10(1.095):
+        peak = band
+    return 10**peak.astype(float)
 
 
 def classify(rgb, base):
@@ -208,12 +214,20 @@ def gate_lines(side, base, index, margins, size):
         line = _line(u, depth, weight, a, slope, tol)
         if line:
             a, slope = line['depth'], np.tan(np.deg2rad(line['tilt_deg']))
-            if line['support'] >= 10 and np.ptp(u[abs(depth-a-slope*u) < tol]) > .14*span:
+            use = abs(depth-a-slope*u) < tol
+            if line['support'] >= 10 and np.ptp(u[use]) > .14*span:
+                # Project the supporting pixels onto the perpendicular axis.
+                # Ignore isolated votes beyond either end of the gate.
+                along = _SIGNS[index]*(u[use]+slope*(depth[use]-n/2))
+                ends = np.sort(along)
+                line['ends'] = (length/2+ends[2], length/2-ends[-3])
                 lines.append(line)
         keep = abs(depth-a-slope*u) > 3*tol
-        u, depth, weight = u[keep], depth[keep], weight[keep]
         if score > 85:
-            break
+            # Even a full-width scene line can have a weaker gate outside it.
+            # Ignore secondary steps inside the two-guard crop margin.
+            keep &= depth < a+slope*u-.01*unit
+        u, depth, weight = u[keep], depth[keep], weight[keep]
     return lines
 
 
@@ -257,6 +271,40 @@ def _orient_nominal(nominal, expected, portrait):
         expected['ratio'] = 1/expected['ratio']
 
 
+def _gate_limits(lines, rows, lengths, aperture, fmt, guard, limits):
+    """Bound disputed corners by the extent of the perpendicular gates."""
+    depth = np.array([e['depth'] if e else lip for e, lip in zip(lines, aperture)])
+    spans = lengths[::2]-depth.reshape(2, 2).sum(1)
+    aspect = max(spans)/min(spans)
+    ratio = _RATIOS.get(fmt)
+    if all(lines) and ratio and abs(np.log(aspect/ratio)) <= .07:
+        return  # Adjacent exposures can share a long edge.
+    for axis, j in ((0, 2), (2, 0)):
+        cross = lines[j:j+2]
+        if not all(e and e['support'] >= 26 for e in cross):
+            continue
+        # Dispute only the deeper margin. A lone unmasked separator is
+        # the only evidence for which exposure to keep on a continuous strip.
+        i = max((axis, axis+1), key=lambda k: depth[k]-aperture[k])
+        edge, other = lines[i], lines[i ^ 1]
+        if not edge or not (other or aperture[i]) or limits[i ^ 1] < lengths[i]:
+            continue
+        bound = max(e['ends'][i % 2] for e in cross)+guard
+        # Neighbouring exposures can align on both sides of a strip.
+        # Keep a strong separator unless there is an exterior alternative.
+        if other and edge['votes'] > 85 and not any(e['depth'] <= bound for e in rows[i]):
+            continue
+        # At Dmin even the perpendicular edges can disappear. The long
+        # gate still sets the minimum short span between two holder lips.
+        if depth[i] <= bound and other and aperture[i] and aperture[i ^ 1] and spans[i//2] < spans[j//2]:
+            opening = lengths[::2]-aperture.reshape(2, 2).sum(1)
+            scale = ratio or _RATIOS.get(_format(opening[1]/opening[0]))
+            if scale and aspect > scale*np.exp(.07):
+                bound = min(bound, lengths[i]-depth[i ^ 1]-spans[j//2]/scale)
+        if edge['depth'] > bound:
+            limits[i] = min(limits[i], bound)
+
+
 def consensus(candidates, shape, expected, holders, holes, nominal):
     """One vote per side. A holder can bound an axis without dictating the film tilt."""
     lengths = np.repeat(shape, 2)
@@ -279,9 +327,10 @@ def consensus(candidates, shape, expected, holders, holes, nominal):
     if not angles:
         raise ValueError('No coherent rebate or holder edges')
     a = max(angles, key=lambda v: sum(max((weight(e, v) for e in row), default=0) for row in rows))
+    limits = lengths.astype(float)
     for _ in range(4):
-        lines = [max((e for e in row if abs(e['tilt_deg']-a) < .95),
-                     key=lambda e: weight(e, a), default=None) for row in rows]
+        lines = [max((e for e in row if e['depth'] <= limit and abs(e['tilt_deg']-a) < .95),
+                     key=lambda e: weight(e, a), default=None) for row, limit in zip(rows, limits)]
         if all(lines) and not nominal.any():
             # A scene step can get many local votes when the holder hides
             # the rebate. Check support at the common tilt. If three edges
@@ -295,6 +344,8 @@ def consensus(candidates, shape, expected, holders, holes, nominal):
                          for e in (holders[i], lines[i])]
                 if drift[0] <= guard < drift[1]:
                     lines[i] = None
+        if not nominal.any():
+            _gate_limits(lines, rows, lengths, aperture, expected.get('format'), guard, limits)
         if all(e and e['support'] >= 26 for e in lines):
             # Matching long to long minimizes the squared error of both spans.
             if nominal.all() and not holes:
@@ -321,12 +372,16 @@ def consensus(candidates, shape, expected, holders, holes, nominal):
     for j, i in enumerate((0, 2)):
         if not np.isfinite(spans[j]) and any(lines[i:i+2]):
             missing = i+int(bool(lines[i]))
-            if holders[missing]:
+            if holders[missing] or (holders[missing ^ 1] and limits[missing] < lengths[i]):
                 # The opposite measured gate excludes any adjacent exposure
                 # that shares the opening. Use this same span for format and crop.
                 estimate[j] = (lengths[i]-aperture[missing]-lines[missing ^ 1]['depth'])*cosine
             elif not any(holders[i:i+2]):
-                estimate[j] = -2*np.nanmin(d[i:i+2])
+                opposite = lines[missing ^ 1]['depth']
+                # If centring would cut a measured edge, estimate halfway
+                # between its last support and the sensor boundary.
+                margin = opposite if opposite <= limits[missing] else limits[missing]/2
+                estimate[j] = (lengths[i]-opposite-margin)*cosine
     measured = estimate[1]/estimate[0]
     name = expected.get('format', 'auto')
     if name == 'auto':
@@ -349,7 +404,10 @@ def consensus(candidates, shape, expected, holders, holes, nominal):
             continue
         size = nominal[j] or estimate[1-j]*(ratio if j else 1/ratio)
         spans[j] = min(size, available[j])
+        disputed = any(limits[i:i+2] < lengths[i:i+2])
         if not any(lines[i:i+2]):
+            if all(holders[i:i+2]) and disputed:
+                spans[j] = available[j]
             mid = (aperture[i]-aperture[i+1])*cosine/2
             d[i:i+2] = [mid-spans[j]/2, -mid-spans[j]/2]
             if holes and holes['side']//2 == j:
@@ -358,7 +416,7 @@ def consensus(candidates, shape, expected, holders, holes, nominal):
                 d[lip ^ 1] = -spans[j]-d[lip]
         else:
             missing = i+int(bool(lines[i]))
-            if not nominal[j] and holders[missing]:
+            if not nominal[j] and holders[missing] and not disputed:
                 spans[j] = estimate[j]
             d[missing] = -spans[j]-d[missing ^ 1]
     expected.update(format=name, ratio=ratio, measured_ratio=measured)
@@ -450,10 +508,23 @@ def infer_expected(rgb, white, format_hint="auto"):
 
 def harvest(rgb, white, labels, model, censored=None):
     """Follow contiguous, uniform rebate patches outward. Never cross a gap."""
+    unit = min(model['shape'])
+    radius = max(2, round(.0016*unit))
+    guard = max(4, radius+round(.0006*unit))
+    blocks = _patches(rgb, white, labels, model, censored, radius, guard)
+    if len(blocks) < 12:
+        # A thin strip may only fit a small patch. Require a complete
+        # uncensored BASE window, including the surrounding guard.
+        blocks = _patches(rgb, white, labels, model, censored, 2, 3, narrow=True)
+    if len(blocks) < 12:
+        raise ValueError(f'Insufficient visible uncensored rebate ({len(blocks)} clean blocks)')
+    return np.asarray(blocks)
+
+
+def _patches(rgb, white, labels, model, censored, radius, guard, narrow=False):
     h, w = model['shape']
     unit = min(h, w)
-    radius = model['patch_radius'] = max(2, round(.0016*unit))
-    guard = max(4, radius+round(.0006*unit))
+    model['patch_radius'] = radius
     ref = np.asarray(model['plateau_dn'])
     theta = model['tilt_deg']
     gate = model['gate_depths']
@@ -483,12 +554,12 @@ def harvest(rgb, white, labels, model, censored=None):
             window = rgb[v, u]
             ok &= ((window > 1) & (window < .985*white)).all((1, 2, 3))
             retry = False
-            if offset == guard+radius:
+            if not narrow and offset == guard+radius:
                 # Only a clear outward path rising into the base can straddle a soft gate.
                 edge = views(np.moveaxis(region, 0, -1))[i]
                 green = views(np.moveaxis(window[..., 1], 0, -1))[i]
                 retry = ok & (edge[0] == BASE).all(0) & (green[0].mean(0) > green[-1].mean(0))
-            ok &= (region == BASE).mean((1, 2)) > .93
+            ok &= (region == BASE).all((1, 2))
             s = slice(guard-radius, guard+radius)
             patch = window[:, s, s].reshape(len(x), -1, 3)
             med = np.median(patch, axis=1)
@@ -502,9 +573,7 @@ def harvest(rgb, white, labels, model, censored=None):
             previous[ok] = med[ok]
             keep = ok | retry
             pos, previous = pos[keep], previous[keep]
-    if len(blocks) < 12:
-        raise ValueError(f'Insufficient visible uncensored rebate ({len(blocks)} clean blocks)')
-    return np.asarray(blocks)
+    return blocks
 
 
 def survey_frame(rgb, white, expected_crop=None, format_hint="auto", censored=None, cell_scale=2):
