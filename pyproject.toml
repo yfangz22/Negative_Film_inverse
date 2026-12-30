@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "negative-film-inverse"
+version = "0.5.0"
+description = "Adaptive RAW film negative inversion pipeline for color (C-41) and B&W silver scans"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "yfangz22", email = "antarcticayu@gmail.com"}]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "rawpy>=0.19",
+    "Pillow>=10.0",
+]
+
+[project.optional-dependencies]
+tiff = ["tifffile>=2023.7"]
+
+[project.scripts]
+film-invert = "v5_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["v5_pipeline*"]
+
+[tool.setuptools.package-data]
+v5_pipeline = [
+    "kernel.cpp",
+    "data/colorimetry/*",
+    "data/spektrafilm/*",
+]
