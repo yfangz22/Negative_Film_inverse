@@ -40,8 +40,12 @@ venv/
 *.SRW
 *.raw
 *.RAW
+*.fff
+*.FFF
 *.tif
+*.TIF
 *.tiff
+*.TIFF
 *.jpg
 *.jpeg
 *.png

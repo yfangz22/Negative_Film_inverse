@@ -113,6 +113,69 @@ def classify(rgb, base):
     return mask
 
 
+def split_strip(rgb, white, censored=None):
+    """Cut across unexposed film between exposures, in original sensor coordinates."""
+    h, w = rgb.shape[:2]
+    whole = [(0, h, 0, w)]
+    pitch = max(1, min(h, w)//512)
+    view = survey_grid(rgb, pitch).astype(np.float32)
+    bad = None if censored is None else survey_grid(censored, pitch) > 0
+    base = _plateau(*_base_hint(view, white, bad))
+    labels = classify(view, base)
+    film = labels < PAD
+    # Half-height crossings of the projections exclude the holder and bare lamp.
+    bounds = []
+    for axis in (1, 0):
+        extent = film.sum(axis)
+        inside = np.flatnonzero(extent > extent.max()/2)
+        if not len(inside):
+            return whole
+        bounds.append(slice(inside[0], inside[-1]+1))
+    region = tuple(bounds)
+    d = np.log10(base/np.maximum(view[region], 1.))
+    clear = (labels[region] == BASE) & (np.ptp(d, axis=2) < .04)
+    if bad is not None:
+        clear &= ~bad[region]
+    image = film[region] & ~clear
+    # Test both directions. A strip can be shorter than the film is wide.
+    for axis in np.argsort(clear.shape)[::-1]:
+        cuts = _strip_cuts(*(np.moveaxis(a, axis, 0) for a in (clear, image, d[..., 1])))
+        if cuts:
+            stops = [0, *(int((bounds[axis].start+c)*pitch) for c in cuts), (h, w)[axis]]
+            return [(a, b, 0, w) if axis == 0 else (0, h, a, b)
+                    for a, b in zip(stops, stops[1:])]
+    return whole
+
+
+def _strip_cuts(clear, image, density):
+    """Find nearly full-width, low-spread chords over the same tilt range as gate_lines."""
+    n, width = clear.shape
+    shortest = width/max(_RATIOS.values())
+    if n < 2*shortest:
+        return []
+    x = np.linspace(.02*width, .98*width, 128).astype(int)
+    y = np.arange(n)[:, None]
+    bar = np.zeros(n, bool)
+    for slope in np.tan(np.deg2rad(np.linspace(-5, 5, 51))):
+        rows = (y+np.rint(slope*(x-width/2)).astype(int)).clip(0, n-1)
+        hit = np.flatnonzero(clear[rows, x].mean(1) >= .95)
+        if len(hit):
+            lo, hi = np.percentile(density[rows[hit], x], [5, 95], axis=1)
+            bar[hit[hi-lo < .035]] = True
+    # A separator needs a resolved interior and substantial exposed film
+    # on both sides. Disconnected traces in the same rebate cannot add frames.
+    runs = np.flatnonzero(np.diff(np.r_[False, bar, False])).reshape(-1, 2)
+    exposed = image[:, x].mean(1) > .5
+    cuts = []
+    start = 0
+    for a, b in runs:
+        if (2 <= b-a < shortest/2 and min(a-start, n-b) >= shortest
+                and min(exposed[start:a].sum(), exposed[b:].sum()) >= shortest/2):
+            cuts.append((a+b)//2)
+            start = b
+    return cuts
+
+
 def views(z):
     z = _plain(z)
     t = z.swapaxes(0, 1)
@@ -281,7 +344,8 @@ def _gate_limits(lines, rows, lengths, aperture, fmt, guard, limits):
         return  # Adjacent exposures can share a long edge.
     for axis, j in ((0, 2), (2, 0)):
         cross = lines[j:j+2]
-        if not all(e and e['support'] >= 26 for e in cross):
+        # A perpendicular line without measured endpoints cannot bound a corner.
+        if not all(e and e['support'] >= 26 and 'ends' in e for e in cross):
             continue
         # Dispute only the deeper margin. A lone unmasked separator is
         # the only evidence for which exposure to keep on a continuous strip.
@@ -426,7 +490,7 @@ def consensus(candidates, shape, expected, holders, holes, nominal):
 
 
 def locate(rgb, white, expected, censored=None, cell_scale=2):
-    if cell_scale not in (2, 3):
+    if cell_scale not in (1, 2, 3):
         raise ValueError('Unsupported CFA cell scale')
     shape = h, w = rgb.shape[:2]
     z, hints = _base_hint(rgb, white, censored)
@@ -486,7 +550,7 @@ def locate(rgb, white, expected, censored=None, cell_scale=2):
     if not tilt:
         cx = round(cx-width/2)+width/2
         cy = round(cy-height/2)+height/2
-    counts = [1, 2, 1] if cell_scale == 2 else [2, 5, 2]
+    counts = [1, 1, 1] if cell_scale == 1 else ([1, 2, 1] if cell_scale == 2 else [2, 5, 2])
     model = dict(shape=list(shape), scale=cell_scale, cx=cx, cy=cy, w=width, h=height,
                  tilt_deg=tilt, applied_deg=tilt, quad_xy=quad(cx, cy, width, height, tilt),
                  gate_depths=gate, lines=dict(zip(SIDES, lines)), insets=depths-gate,
@@ -719,9 +783,9 @@ def spatial_priors(scans):
         exif = m.get('exif', {})
         m['session'] = _session(m)
         signature = (tuple(m['shape']), exif.get('camera', m.get('camera')),
-                     exif.get('lens', m.get('lens')), m.get('scanner'), m['session'])
+                     exif.get('lens', m.get('lens')), m.get('scanner'), m['session'], m.get('strip_index'))
         groups.setdefault(signature, []).append(k)
-    for i, ((shape, camera, lens, scanner, session), members) in enumerate(groups.items()):
+    for i, ((shape, camera, lens, scanner, session, _), members) in enumerate(groups.items()):
         acquisition = dict(shape=shape, camera=camera, lens=lens, scanner=scanner)
         root = f'session:{i}:{session}' if session is not None else f'global:{i}'
         pools = {root: members}
@@ -804,12 +868,14 @@ def extract_deskewed_density(rgb, model, sites=None, scale=None):
     cell_scale = int(model.get('scale', 2))
     if scale is None:
         scale = rgb.shape[0]//h
-    if scale not in (1, cell_scale) or rgb.shape != (scale*h, scale*w, 3):
+    if cell_scale not in (1, 2, 3) or scale not in (1, cell_scale) or rgb.shape != (scale*h, scale*w, 3):
         raise ValueError('Incompatible cell or demosaic geometry')
     s = int(scale)
     beta = np.array(model['coefficients'], np.float32)
     floor = np.ones(3, np.float32)
-    if s == cell_scale:
+    if cell_scale == 1:
+        model['demosaic_gain_rgb'] = [1., 1., 1.]
+    elif s == cell_scale and cell_scale > 1:
         if sites is None or not len(sites):
             raise ValueError('Full-resolution calibration requires clean cell sites')
         sites = np.asarray(sites, float)
@@ -877,7 +943,7 @@ def align_mask(mask, model, scale=1, order=1, cval=1.0):
     src = np.asarray(mask)
     h, w = model['shape']
     cell_scale = int(model.get('scale', 2))
-    if scale not in (1, cell_scale) or src.shape != (scale*h, scale*w):
+    if cell_scale not in (1, 2, 3) or scale not in (1, cell_scale) or src.shape != (scale*h, scale*w):
         raise ValueError('Mask has incompatible sensor geometry')
     size = scale*model['h'], scale*model['w']
     centre = np.array([model['cy'], model['cx']])*scale

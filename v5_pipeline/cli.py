@@ -17,6 +17,8 @@ def main(argv=None):
     batch.add_argument('raw', nargs='+')
     batch.add_argument('--out', required=True)
     batch.add_argument('--rolls')
+    batch.add_argument('--input-gamma', default='auto',
+                       help='RGB scanner transfer: auto (metadata), srgb, or a positive gamma')
     batch.add_argument('--format', choices=FORMATS, default='auto')
     batch.add_argument('--workers', type=int, default=4)
     batch.add_argument('--no-sheets', action='store_true')
@@ -52,7 +54,8 @@ def main(argv=None):
                                   workers=args.workers, make_sheets=not args.no_sheets,
                                   scanner=args.scanner, stock=args.stock, mode=args.mode, wb=args.wb,
                                   bw=args.bw, look=args.look, rotate=args.rotate, flip=args.flip, tiff=args.tiff,
-                                  jpeg_quality=args.jpeg_quality, target_mb=args.target_mb)
+                                  jpeg_quality=args.jpeg_quality, target_mb=args.target_mb,
+                                  input_gamma=args.input_gamma)
             print(json.dumps({k: v for k, v in report.items() if k != 'frames'}, ensure_ascii=False))
             return int(not report['count'] or (args.strict and not report['ok']))
         if args.action == 'export-density':
@@ -61,7 +64,8 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.action == 'prepare':
-            prepare_batch(args.raw, args.out, args.rolls, args.format, args.workers, not args.no_sheets)
+            prepare_batch(args.raw, args.out, args.rolls, args.format, args.workers, not args.no_sheets,
+                          input_gamma=args.input_gamma)
         summary = check_output(args.out)
         print(json.dumps(summary, ensure_ascii=False))
         return int(not summary['ok'] and (args.action == 'check' or args.strict))

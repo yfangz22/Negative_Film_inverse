@@ -72,12 +72,12 @@ def _render(path, m, fit, wb, out, tiff, look):
     rgb = _orient(rgb, m)
     entry = dict(source=str(path), group=key, calibration=cal, metering=meter,
                  dimensions=rgb.shape[1::-1], rotation=m['rotation'], flip=m['flip_horizontal'],
-                 demosaic_gain_rgb=m['demosaic_gain_rgb'], nonfinite=m['nonfinite'])
+                 demosaic_gain_rgb=m.get('demosaic_gain_rgb', [1., 1., 1.]), nonfinite=m['nonfinite'])
     if cal['bw']:
         entry['channel_spread'] = int(np.ptp(rgb, axis=2).max())
     if tiff:
         import tifffile
-        with (out/(path.stem+'.tif')).open('xb') as f:
+        with (out/(m['stem']+'.tif')).open('xb') as f:
             tifffile.imwrite(f, rgb, photometric='rgb', iccprofile=ICC, metadata=None,
                              compression='deflate', maxworkers=1)
     return _preview(rgb), entry
@@ -131,7 +131,7 @@ def _budget_prints(spool, out, stems, budget, workers):
 def invert_batch(raw_inputs, out_dir, *, rolls_path=None, format_hint='auto',
                  scanner='auto', stock=GENERIC, mode='roll', wb='auto', bw=False, look='film',
                  rotate=None, flip=False, workers=4, tiff=False, jpeg_quality=92,
-                 target_mb=None, make_sheets=True):
+                 target_mb=None, make_sheets=True, input_gamma='auto'):
     """Prepare, infer and render a batch. Use a fresh output directory."""
     if look not in LOOKS:
         raise ValueError('Invalid display look')
@@ -149,8 +149,9 @@ def invert_batch(raw_inputs, out_dir, *, rolls_path=None, format_hint='auto',
     if flip:
         overrides['flip_horizontal'] = True
     prep = prepare_batch(paths.values(), out/'prep', rolls_path, format_hint, workers,
-                         make_sheets, {s: overrides for s in paths})
+                         make_sheets, {s: overrides for s in paths}, input_gamma=input_gamma)
     frames, failures = prep['frames'], prep['failures'].copy()
+    paths = {s: paths[m.get('source_stem', s)] for s, m in frames.items()}
     fits = _calibrate(paths, frames, failures, workers, scanner, stock, mode, wb, bw)
     prints, tiles = {}, {}
     sheet, sheet_bytes, print_bytes = None, 0, 0
@@ -184,7 +185,8 @@ def invert_batch(raw_inputs, out_dir, *, rolls_path=None, format_hint='auto',
         if target_mb is not None and prints:
             budget = int(target_mb*1_000_000)-sheet_bytes
             jpeg_quality, print_bytes = _budget_prints(spool, out, prints, budget, workers)
-    report = dict(machine=_machine(), look=look, frames=prints, count=len(prints), input_count=len(paths),
+    report = dict(machine=_machine(), look=look, frames=prints, count=len(prints),
+                  input_count=prep['input_count'], file_count=prep['file_count'],
                   failures=failures, flagged=prep['flagged'], ok=not failures and not prep['flagged'],
                   jpeg_quality=jpeg_quality, target_mb=target_mb, jpeg_bytes=print_bytes+sheet_bytes,
                   sheet=sheet, sheet_bytes=sheet_bytes, tiff=tiff)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "negative-film-inverse"
-version = "0.5.1"
-description = "Adaptive RAW film negative inversion pipeline for color (C-41) and B&W silver scans"
+version = "0.6.0"
+description = "Adaptive film negative inversion pipeline for camera RAW and 16-bit RGB scanner scans (C-41 & B&W silver)"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [{name = "yfangz22", email = "antarcticayu@gmail.com"}]
@@ -15,6 +15,7 @@ dependencies = [
     "scipy>=1.10",
     "rawpy>=0.19",
     "Pillow>=10.0",
+    "tifffile>=2023.7",
 ]
 
 [project.optional-dependencies]

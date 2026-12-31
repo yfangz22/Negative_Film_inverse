@@ -15,14 +15,15 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 if __package__:
     from . import geometry as geom
-    from .raw_io import read_cells, demosaic_linear
+    from .raw_io import SCAN_EXTENSIONS, _input_gamma, _slice_shape, read_cells, demosaic_linear
 else:  # Direct use with the package directory on sys.path
     import geometry as geom
-    from raw_io import read_cells, demosaic_linear
+    from raw_io import SCAN_EXTENSIONS, _input_gamma, _slice_shape, read_cells, demosaic_linear
 
 
 RAW_EXTENSIONS = {'.arw', '.dng', '.cr2', '.cr3', '.nef', '.nrw', '.orf', '.rw2',
                   '.raf', '.pef', '.srw', '.raw', '.rwl', '.mrw', '.sr2', '.3fr', '.iiq'}
+INPUT_EXTENSIONS = RAW_EXTENSIONS | SCAN_EXTENSIONS
 BG = (30, 33, 37)
 
 
@@ -40,14 +41,14 @@ def _inputs(inputs):
         inputs = [inputs]
     for item in inputs:
         path = Path(item)
-        files = (sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in RAW_EXTENSIONS)
+        files = (sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() in INPUT_EXTENSIONS)
                  if path.is_dir() else [path])
         for p in files:
             if p.stem in paths:
                 raise ValueError(f'Duplicate frame stem {p.stem!r}')
             paths[p.stem] = p
     if not paths:
-        raise ValueError('No RAW inputs')
+        raise ValueError('No RAW or scanner inputs')
     return paths
 
 
@@ -73,6 +74,8 @@ def _rolls(path, inputs):
     result = {}
     if path:
         for roll in json.loads(Path(path).read_text())['rolls']:
+            if 'input_gamma' in roll:
+                roll['input_gamma'] = _input_gamma(roll['input_gamma'])
             stems = roll.get('stems')
             if stems is None:
                 stems = (s for s in inputs if (number := re.search(r'(\d+)$', s))
@@ -84,14 +87,15 @@ def _rolls(path, inputs):
     return result
 
 
-def _orientation(stem, roll, exif, overrides):
+def _orientation(stem, roll, exif, overrides, source):
     # Clockwise, followed by a horizontal flip in displayed coordinates.
     angle, flip = {2: (0, True), 3: (180, False), 4: (180, True), 5: (90, True),
                    6: (90, False), 7: (270, True), 8: (270, False)}.get(exif, (0, False))
-    angle = roll.get('rotate_overrides', {}).get(stem, roll.get('rotate', angle))
+    rotations = roll.get('rotate_overrides', {})
+    angle = rotations.get(stem, rotations.get(source, roll.get('rotate', angle)))
     if 'flip_stems' in roll:
-        flip = stem in roll['flip_stems']
-    override = overrides.get(stem, {})
+        flip = stem in roll['flip_stems'] or source in roll['flip_stems']
+    override = overrides.get(stem, overrides.get(source, {}))
     if isinstance(override, dict):
         angle = override.get('rotation', angle)
         flip = override.get('flip_horizontal', flip)
@@ -107,23 +111,48 @@ def _orient(array, model):
     return out[:, ::-1] if model.get('flip_horizontal') else out
 
 
-def _first(path, roll, hint, orientations):
-    cells, white, info = read_cells(path, with_exif=True)
+def _first(path, rolls, hint, orientations, run, input_gamma):
+    """Split with the source roll's transfer and survey in each frame's coordinates."""
+    source_roll = rolls.get(path.stem, {})
+    source_gamma = source_roll.get('input_gamma', input_gamma)
+    cells, white, info = read_cells(path, with_exif=True, input_gamma=source_gamma)
     exif = info['exif']
     sensor = {k: info[k] for k in ('phase', 'color_desc', 'black_dn', 'white_dn',
                                    'cfa_counts', 'cfa_period', 'scale')}
     censored = info['sat_mask'] | info['floor_mask']
+    if 'transfer' in info:
+        sensor.update(transfer=info['transfer'], input_gamma=info['input_gamma'])
     del info
-    expected = roll.get('expected_crop')
-    model, blocks = geom.survey_frame(cells, white, expected, roll.get('format', hint), censored,
-                                      cell_scale=sensor['scale'])
-    angle, flip = _orientation(path.stem, roll, exif['orientation'], orientations)
-    model.update(**sensor, stem=path.stem, file=path.name, exif=exif, rotation=angle,
-                 flip_horizontal=flip, roll=roll.get('name'), session=geom._session(roll),
-                 date=roll.get('date') or exif['date'], scanner=roll.get('scanner'),
-                 stock=roll.get('stock'),
-                 bw=roll.get('bw', model['bw']))
-    return model, blocks
+    slices = geom.split_strip(cells, white, censored) if sensor['scale'] == 1 else [None]
+
+    def survey(stem, index, bounds):
+        roll = rolls.get(stem, source_roll)
+        gamma = roll.get('input_gamma', source_gamma)
+        rgb, bad, metadata = cells, censored, sensor
+        if gamma != source_gamma:
+            rgb, _, frame = read_cells(path, source_slice=bounds, input_gamma=gamma)
+            bad = frame['sat_mask'] | frame['floor_mask']
+            metadata = dict(sensor, transfer=frame['transfer'], input_gamma=frame['input_gamma'])
+        elif len(slices) > 1:
+            y0, y1, x0, x1 = bounds
+            rgb, bad = cells[y0:y1, x0:x1], censored[y0:y1, x0:x1]
+        model, blocks = geom.survey_frame(rgb, white, roll.get('expected_crop'),
+                                          roll.get('format', hint), bad, cell_scale=sensor['scale'])
+        angle, flip = _orientation(stem, roll, exif['orientation'], orientations, path.stem)
+        model.update(**metadata, stem=stem, file=path.name, exif=exif, rotation=angle,
+                     flip_horizontal=flip, roll=roll.get('name'), session=geom._session(roll),
+                     date=roll.get('date') or exif['date'], scanner=roll.get('scanner'),
+                     stock=roll.get('stock'), bw=roll.get('bw', model['bw']))
+        if len(slices) > 1:
+            model.update(source_stem=path.stem, source_slice=list(bounds),
+                         strip_index=index, strip_count=len(slices))
+        return model, blocks
+
+    results = {}
+    for i, bounds in enumerate(slices, 1):
+        stem = path.stem if len(slices) == 1 else f'{path.stem}_f{i:02d}'
+        results[stem] = run('survey', stem, survey, stem, i, bounds)
+    return results
 
 
 def _overlay(cells, m, sites):
@@ -149,8 +178,13 @@ def _proof(d, model):
     return Image.fromarray(_orient(out, model))
 
 
+def _model_cells(path, model):
+    return read_cells(path, source_slice=model.get('source_slice'),
+                      input_gamma=model.get('input_gamma', 'auto'))
+
+
 def _second(path, model, sites, make_sheets):
-    cells, _, info = read_cells(path)
+    cells, _, info = _model_cells(path, model)
     opaque = geom.align_mask(info['floor_mask'], model, order=0)
     del info
     d = geom.extract_deskewed_density(cells, model, scale=1)
@@ -232,9 +266,10 @@ def _review(manifest):
 
 
 def prepare_batch(raw_inputs, out_dir, rolls_path=None, format_hint="auto", workers=8,
-                  make_sheets=True, orientations=None):
+                  make_sheets=True, orientations=None, input_gamma='auto'):
     """Prepare a directory, one RAW, or paths. The returned manifest includes failures."""
     paths = _inputs(raw_inputs)
+    input_gamma = _input_gamma(input_gamma)
     rolls = _rolls(rolls_path, paths)
     out = Path(out_dir)
     scans, frames, sites, failures = {}, {}, {}, {}
@@ -248,12 +283,14 @@ def prepare_batch(raw_inputs, out_dir, rolls_path=None, format_hint="auto", work
             return None
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        tasks = {s: pool.submit(run, 'survey', s, _first, p, rolls.get(s, {}),
-                                format_hint, orientations or {}) for s, p in paths.items()}
-        for s, task in tasks.items():
-            pair = task.result()
-            if pair is not None:
-                scans[s] = pair
+        tasks = {s: pool.submit(run, 'survey', s, _first, p, rolls, format_hint,
+                                orientations or {}, run, input_gamma) for s, p in paths.items()}
+        for source, task in tasks.items():
+            for s, pair in (task.result() or {}).items():
+                if s != source and s in paths:
+                    raise ValueError(f'Duplicate frame stem {s!r}')
+                if pair is not None:
+                    scans[s] = pair
         priors, trials = geom.spatial_priors(scans)
         for s, (m, data) in scans.items():
             points = run('calibrate', s, geom.calibrate_frame, m, data, priors, trials[s])
@@ -262,7 +299,8 @@ def prepare_batch(raw_inputs, out_dir, rolls_path=None, format_hint="auto", work
         # Bound the lifetime of review rasters to a single page.
         stems = list(sites)
         for start in range(0, len(stems), 24):
-            tasks = {s: pool.submit(run, 'density', s, _second, paths[s], scans[s][0],
+            tasks = {s: pool.submit(run, 'density', s, _second,
+                                    paths[scans[s][0].get('source_stem', s)], scans[s][0],
                                     sites[s], make_sheets) for s in stems[start:start+24]}
             tiles = {}
             for s, task in tasks.items():
@@ -287,7 +325,8 @@ def prepare_batch(raw_inputs, out_dir, rolls_path=None, format_hint="auto", work
     if picks:
         sheets.append(_contact({s: corners[s] for s in picks}, frames, 2, out, 'edge_audit_24.jpg'))
     flagged = [s for s, m in frames.items() if m['qa']['flags']]
-    manifest = dict(machine=_machine(), count=len(frames), input_count=len(paths), frames=frames,
+    manifest = dict(machine=_machine(), count=len(frames), file_count=len(paths),
+                    input_count=len(frames)+len(failures), frames=frames,
                     priors=priors, failures=failures, flagged=flagged, ok=not failures and not flagged,
                     make_sheets=make_sheets, sheets=sheets, edge_audit=picks)
     with _atomic(out/'sites.npz') as stream, zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as archive:
@@ -316,10 +355,10 @@ def load_density(raw_path, model, sites=None, scale=None, orient=False):
         scale = cell_scale
     if scale not in (1, cell_scale):
         raise ValueError(f'Scale must be 1 or {cell_scale}')
-    if scale == cell_scale and sites is None and 'sites_path' in model:
+    if scale == cell_scale and cell_scale > 1 and sites is None and 'sites_path' in model:
         with np.load(model['sites_path'], allow_pickle=False) as archive:
             sites = archive[f"{model['stem']}.npy"]
-    rgb = read_cells(raw_path)[0] if scale == 1 else demosaic_linear(raw_path)
+    rgb = _model_cells(raw_path, model)[0] if scale == 1 else demosaic_linear(raw_path)
     d = geom.extract_deskewed_density(rgb, model, sites, scale)
     if not np.isfinite(d).all():
         raise ValueError('Non-finite density')
@@ -336,13 +375,17 @@ def export_density(raw_inputs_or_dir, out_dir, dest_dir, stems=None, fmt="npy", 
     if isinstance(stems, str):
         stems = [s.strip() for s in stems.split(',')]
     selected = list(frames) if stems is None else list(dict.fromkeys(stems))
-    if not selected or not set(selected) <= (paths.keys() & frames.keys()):
+    if not selected or any(s not in frames or frames[s].get('source_stem', s) not in paths
+                           for s in selected):
         raise ValueError('Selection is empty or missing RAWs or prepared frames')
 
     def save(stem):
         m = frames[stem]
-        d = load_density(paths[stem], m, scale=scale, orient=orient)
+        source = paths[m.get('source_stem', stem)]
         path = Path(dest_dir)/(stem+('.npy' if fmt == 'npy' else '.tif'))
+        if path.resolve() == source.resolve():
+            raise ValueError('Export destination would overwrite source scan')
+        d = load_density(source, m, scale=scale, orient=orient)
         with _atomic(path) as f:
             if fmt == 'npy':
                 np.save(f, d, allow_pickle=False)
@@ -350,10 +393,12 @@ def export_density(raw_inputs_or_dir, out_dir, dest_dir, stems=None, fmt="npy", 
                 import tifffile
                 tifffile.imwrite(f, d, photometric='rgb', compression='deflate', maxworkers=1)
         actual_scale = int(m.get('scale', 2)) if scale is None else scale
-        entry = dict(stem=stem, raw=paths[stem].name, file=path.name, dtype=str(d.dtype),
+        entry = dict(stem=stem, raw=source.name, file=path.name, dtype=str(d.dtype),
                      shape=list(d.shape), scale=actual_scale, oriented=orient, rotation=m['rotation'],
                      flip_horizontal=m['flip_horizontal'], units='-log10(T)', channels='RGB',
                      tilt_deg=m['applied_deg'], quad_xy=m['quad_xy'], machine=_machine())
+        if 'source_slice' in m:
+            entry['source_slice'] = m['source_slice']
         _json(path.parent/f'{stem}.json', entry)
         return entry
 
@@ -378,12 +423,16 @@ def check_output(out_dir):
         for s, m in frames.items():
             sites = archive[f'{s}.npy']
             cell_scale = int(m.get('scale', 2))
+            if 'input_gamma' in m:
+                _input_gamma(m['input_gamma'], scanner=cell_scale == 1)
             q = np.asarray(m['density_q0_01_50_99_100'], float)
             if (sites.shape != (sum(m['blocks'].values()), 2) or len(sites) < 10
                     or not np.isfinite(sites).all() or (sites < 0).any() or (sites >= m['shape']).any()
                     or q.shape != (5, 3) or not np.isfinite(q).all() or (np.diff(q, axis=0) < 0).any()
                     or np.shape(m['coefficients']) != (6, 3) or m['nonfinite'] or min(m['w'], m['h']) < 1
-                    or cell_scale not in (2, 3) or m['crop_px'] != [cell_scale*m['w'], cell_scale*m['h']]
+                    or cell_scale not in (1, 2, 3) or m['crop_px'] != [cell_scale*m['w'], cell_scale*m['h']]
+                    or ('source_slice' in m and (cell_scale != 1 or not m.get('source_stem')
+                                                or _slice_shape(m['source_slice']) != m['shape']))
                     or max(m['rms_rgb']) > .016
                     or m['crop_ff_ptp_D'] > geom.MAX_FLAT_D):
                 raise ValueError(f'Invalid frame {s}')
